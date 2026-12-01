@@ -26,6 +26,16 @@ from .http_util import TIMEOUT, USER_AGENT, RateLimiter, TTLCache, request_with_
 
 DATA_BASE = "https://data.nadlan.gov.il/api"
 GOVMAP_SEARCH = "https://es.govmap.gov.il/TldSearch/api"
+GOVMAP_API = "https://www.govmap.gov.il/api"
+
+# GovMap search-service result types we surface (poi/institutes/etc. are
+# dropped — they are not entry points for the other tools).
+_SEARCH_SERVICE_TYPES = {
+    "settlement": "SETTLEMENT",
+    "street": "STREET",
+    "neighborhood": "NEIGHBORHOOD",
+    "address": "ADDRESS",
+}
 
 CACHE_STATIC = 6 * 3600  # settlement / neighborhood files
 CACHE_INDEX = 24 * 3600  # lookup indexes
@@ -59,13 +69,162 @@ class NadlanClient:
 
     # -- search (GovMap autocomplete, no auth) ------------------------------ #
     def search(self, query: str) -> list[SearchResult]:
-        """Primary: the GovMap autocomplete the site uses. Fallback (when that
-        host is unreachable / drops the connection, as some egress IPs see):
-        settlement-name matching against the static setl_types index."""
+        """Resolve a free-text query to typed ids.
+
+        Primary: the GovMap search-service autocomplete
+        (www.govmap.gov.il/api/search-service/autocomplete) — the same
+        endpoint find_recent_deals_for_address uses successfully. Secondary:
+        the legacy es.govmap.gov.il TldSearch autocomplete (that host drops
+        connections from many egress IPs). Last resort: settlement-name
+        matching against the static setl_types index."""
         key = f"search:{query}"
         cached = self._cache.get(key)
         if cached is not None:
             return cached
+        results = self._search_service(query)
+        if not results:
+            results = self._search_tld(query)
+        if not results:
+            results = self._search_settlements_fallback(query)
+        self._cache.set(key, results, 3600)
+        return results
+
+    def _search_service(self, query: str) -> list[SearchResult]:
+        """Map www.govmap.gov.il search-service autocomplete results.
+
+        Response shape (verified live): {"results": [{"id":
+        "street|STREET_MID_POINT|36985|רוטשילד|תל אביב", "text": "רוטשילד
+        תל אביב", "type": "street", "shape": "POINT(...)", ...}]}. The
+        composite id's 3rd segment is a GovMap object id; where possible we
+        enrich to the nadlan.gov.il ids the other tools consume (settlement
+        code, static street id, neighborhood UNIQ_ID)."""
+        try:
+            resp = request_with_retry(
+                self._client,
+                "POST",
+                f"{GOVMAP_API}/search-service/autocomplete",
+                limiter=self._search_limiter,
+                json={
+                    "searchText": query,
+                    "language": "he",
+                    "isAccurate": False,
+                    "maxResults": 10,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            return []
+        out: list[SearchResult] = []
+        for raw in (data.get("results") or [])[:10]:
+            mapped = self._map_search_service_result(raw)
+            if mapped is not None:
+                out.append(mapped)
+        return out
+
+    def _map_search_service_result(self, raw: dict) -> SearchResult | None:
+        type_name = _SEARCH_SERVICE_TYPES.get(str(raw.get("type") or "").lower())
+        if type_name is None:
+            return None
+        label = str(raw.get("text") or raw.get("originalText") or "")
+        parts = [p.strip() for p in str(raw.get("id") or "").split("|")]
+        obj_id = parts[2] if len(parts) > 2 else ""
+        name = parts[3] if len(parts) > 3 else ""
+        hint = parts[4] if len(parts) > 4 else ""
+        result_id = obj_id
+        try:
+            if type_name == "SETTLEMENT":
+                code = self._resolve_settlement_code(label or name)
+                if code:
+                    result_id = code
+            elif type_name == "STREET" and name:
+                code = self._resolve_settlement_code(
+                    self._settlement_hint(label, name) or hint
+                )
+                sid = self._static_street_id(code, name) if code else None
+                if sid:
+                    result_id = sid
+            elif type_name == "NEIGHBORHOOD" and name:
+                code = self._resolve_settlement_code(
+                    self._settlement_hint(label, name) or hint
+                )
+                nid = self._static_neighborhood_id(code, name) if code else None
+                if nid:
+                    result_id = nid
+        except Exception:
+            result_id = obj_id
+        return SearchResult(type=type_name, id=str(result_id), label=label)
+
+    @staticmethod
+    def _settlement_hint(label: str, name: str) -> str:
+        """'רוטשילד תל אביב' + street 'רוטשילד' -> 'תל אביב' (normalised)."""
+        from .hebrew import normalize_hebrew
+
+        norm_label = normalize_hebrew(label)
+        norm_name = normalize_hebrew(name)
+        if norm_name and norm_label.startswith(norm_name + " "):
+            return norm_label[len(norm_name) + 1 :]
+        return ""
+
+    def _resolve_settlement_code(self, hint: str) -> str | None:
+        """Match a settlement-name hint against the static setl_types index:
+        exact normalised match, else token-boundary prefix match either way
+        ('תל אביב' -> 'תל אביב -יפו' / 5000)."""
+        from .hebrew import normalize_hebrew
+
+        needle = normalize_hebrew(hint or "")
+        if not needle:
+            return None
+        extends: tuple[str, str] | None = None  # name extends the hint
+        extended_by: tuple[str, str] | None = None  # hint extends the name
+        for code, info in (self.settlement_types() or {}).items():
+            name = normalize_hebrew((info or {}).get("SETL_NAME") or "")
+            if not name:
+                continue
+            if name == needle:
+                return str(code)
+            if name.startswith(needle + " "):
+                # e.g. hint 'תל אביב' -> 'תל אביב יפו' (5000); closest wins.
+                if extends is None or len(name) < len(extends[1]):
+                    extends = (str(code), name)
+            elif len(name.split()) >= 2 and needle.startswith(name + " "):
+                # Multi-token names only: a one-token name like 'תל' must not
+                # swallow every hint that merely starts with it.
+                if extended_by is None or len(name) > len(extended_by[1]):
+                    extended_by = (str(code), name)
+        chosen = extends or extended_by
+        return chosen[0] if chosen else None
+
+    def _static_street_id(self, settlement_code: str, street_name: str) -> str | None:
+        from .hebrew import normalize_hebrew
+
+        target = normalize_hebrew(street_name)
+        if not target:
+            return None
+        summary = self.settlement_summary(int(settlement_code))
+        for st in summary.get("otherSettlmentStreets") or []:
+            if normalize_hebrew((st or {}).get("title")) == target:
+                return str(st.get("id"))
+        return None
+
+    def _static_neighborhood_id(
+        self, settlement_code: str, neighborhood_name: str
+    ) -> str | None:
+        from .hebrew import normalize_hebrew
+
+        target = normalize_hebrew(neighborhood_name)
+        if not target:
+            return None
+        summary = self.settlement_summary(int(settlement_code))
+        for h in summary.get("otherNeighborhoods") or []:
+            if normalize_hebrew((h or {}).get("title")) == target:
+                return str(h.get("id"))
+        return None
+
+    def _search_tld(self, query: str) -> list[SearchResult]:
+        """Legacy es.govmap.gov.il TldSearch autocomplete (native nadlan
+        Key ids when it answers; the host is unreachable from many egress
+        IPs, so any failure just yields no results)."""
         results: list[SearchResult] = []
         try:
             resp = request_with_retry(
@@ -88,9 +247,6 @@ class NadlanClient:
                     )
         except Exception:
             results = []
-        if not results:
-            results = self._search_settlements_fallback(query)
-        self._cache.set(key, results, 3600)
         return results
 
     def settlement_types(self) -> dict:

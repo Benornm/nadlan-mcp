@@ -43,8 +43,12 @@
    חלקיות) — לכן מוחזר חציון אחרי סינון חריגים, לא ממוצע בלבד.
 5. מדד הלמ"ס: שלושת הערכים האחרונים **ארעיים** ומתעדכנים; המדד מפגר
    2–3 חודשים אחרי השוק.
-6. חיפוש: ה-autocomplete הראשי (`es.govmap.gov.il`) חוסם חלק מכתובות
-   ה-egress (מחזיר empty reply). במקרה כזה ה-`search` נופל להתאמת שמות
+6. חיפוש: ה-autocomplete הראשי הוא ה-search-service של GovMap
+   ‏(`www.govmap.gov.il/api/search-service/autocomplete`, אותו endpoint
+   שמשמש את `find_recent_deals_for_address`), והתוצאות מועשרות למזהי
+   nadlan.gov.il (קוד יישוב / מזהה רחוב סטטי / UNIQ_ID של שכונה) כשההתאמה
+   חד-משמעית. ה-autocomplete הישן (`es.govmap.gov.il`) חוסם חלק מכתובות
+   ה-egress (מחזיר empty reply) ולכן משמש רק כגיבוי, ואחריו התאמת שמות
    יישובים מתוך אינדקס `setl_types` הסטטי.
 
 ## ארכיטקטורה
