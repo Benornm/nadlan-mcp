@@ -9,6 +9,9 @@ owner's Oura MCP connection):
 - Access tokens are stateless HS256 JWTs signed with MCP_SECRET (survive
   restarts). Clients / codes / refresh tokens persist in Upstash Redis REST
   when configured, otherwise in-memory (dev only, warning logged).
+  All store keys are isolated under the ``nadlan:`` prefix
+  (``nadlan:oauth:client|code|refresh:*``) so the Upstash database can be
+  shared safely with the owner's other servers (e.g. Oura MCP).
 """
 
 from __future__ import annotations
@@ -177,7 +180,7 @@ def _hash_secret(secret: str) -> str:
 def _issue_token_pair(base: str, client_id: str) -> dict:
     refresh = "rt_" + secrets.token_urlsafe(40)
     store.set(
-        f"oauth:refresh:{refresh}",
+        f"nadlan:oauth:refresh:{refresh}",
         json.dumps({"client_id": client_id, "created": int(time.time())}),
         REFRESH_TTL,
     )
@@ -201,7 +204,7 @@ def _client_auth(request_form: dict, auth_header: str | None) -> dict | None:
             client_id, secret = cid, sec
         except Exception:
             return None
-    raw = store.get(f"oauth:client:{client_id}") if client_id else None
+    raw = store.get(f"nadlan:oauth:client:{client_id}") if client_id else None
     if not raw:
         return None
     client = json.loads(raw)
@@ -284,7 +287,7 @@ async def register(request: Request) -> JSONResponse:
         "token_endpoint_auth_method": method,
         "client_name": body.get("client_name", ""),
     }
-    store.set(f"oauth:client:{client_id}", json.dumps(record), 10 * 365 * 24 * 3600)
+    store.set(f"nadlan:oauth:client:{client_id}", json.dumps(record), 10 * 365 * 24 * 3600)
     out = {
         "client_id": client_id,
         "redirect_uris": redirect_uris,
@@ -324,7 +327,7 @@ def _login_page(params: dict, error: str = "") -> HTMLResponse:
 def _validate_authorize_params(params: dict) -> str | None:
     if params.get("response_type") != "code":
         return "response_type must be 'code'."
-    raw = store.get(f"oauth:client:{params.get('client_id','')}")
+    raw = store.get(f"nadlan:oauth:client:{params.get('client_id','')}")
     if not raw:
         return "Unknown client_id. Register first."
     client = json.loads(raw)
@@ -355,7 +358,7 @@ async def authorize_post(request: Request):
         return _login_page(params, error="סיסמה שגויה / Owner secret mismatch.")
     code = secrets.token_urlsafe(32)
     store.set(
-        f"oauth:code:{code}",
+        f"nadlan:oauth:code:{code}",
         json.dumps(
             {
                 "client_id": params["client_id"],
@@ -381,11 +384,11 @@ async def token(request: Request) -> JSONResponse:
         return JSONResponse({"error": "invalid_client"}, status_code=401)
     grant = form.get("grant_type")
     if grant == "authorization_code":
-        raw = store.get(f"oauth:code:{form.get('code','')}")
+        raw = store.get(f"nadlan:oauth:code:{form.get('code','')}")
         if not raw:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
         record = json.loads(raw)
-        store.delete(f"oauth:code:{form.get('code','')}")
+        store.delete(f"nadlan:oauth:code:{form.get('code','')}")
         if record["client_id"] != client["client_id"]:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
         if form.get("redirect_uri") != record["redirect_uri"]:
@@ -400,13 +403,13 @@ async def token(request: Request) -> JSONResponse:
         return JSONResponse(_issue_token_pair(base, client["client_id"]))
     if grant == "refresh_token":
         rt = form.get("refresh_token", "")
-        raw = store.get(f"oauth:refresh:{rt}")
+        raw = store.get(f"nadlan:oauth:refresh:{rt}")
         if not raw:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
         record = json.loads(raw)
         if record["client_id"] != client["client_id"]:
             return JSONResponse({"error": "invalid_grant"}, status_code=400)
-        store.delete(f"oauth:refresh:{rt}")  # rotation: old token dies here
+        store.delete(f"nadlan:oauth:refresh:{rt}")  # rotation: old token dies here
         return JSONResponse(_issue_token_pair(base, client["client_id"]))
     return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
 
@@ -415,5 +418,5 @@ async def revoke(request: Request) -> JSONResponse:
     form = {k: str(v) for k, v in (await request.form()).items()}
     tok = form.get("token", "")
     if tok:
-        store.delete(f"oauth:refresh:{tok}")
+        store.delete(f"nadlan:oauth:refresh:{tok}")
     return JSONResponse({})

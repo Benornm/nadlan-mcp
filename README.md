@@ -64,7 +64,9 @@ FastMCP (Streamable HTTP, stateless)  /mcp   +   /health (פתוח)
   `/register` (DCR, נשלט ב-`MCP_ALLOW_REGISTRATION`), `/authorize`, `/token`
   (‏PKCE S256 חובה, refresh עם rotation), `/revoke`. Access token = JWT
   חתום ב-`MCP_SECRET` (stateless). Clients/codes/refresh נשמרים ב-Upstash
-  Redis אם הוגדר, אחרת בזיכרון (אזהרה בלוג).
+  Redis אם הוגדר, אחרת בזיכרון (אזהרה בלוג). אפשר לשתף Upstash database
+  קיים עם שרתים אחרים של הבעלים — כל המפתחות של שרת זה מבודדים תחת
+  ה-prefix ‏`nadlan:` ‏(`nadlan:oauth:*`).
 - **Redirect URI allowlist**: `https://agent.meta.ai/api/hatch/oauth/callback`
   ו-localhost בלבד.
 - **Hardening**: rate limiting יוצא (nadlan ≤5/s, GovMap ≤4/s, CBS ≤2/s)
