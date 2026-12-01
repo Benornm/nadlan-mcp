@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: nadlan-mcp
+    env: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: MCP_SECRET
+        sync: false
+      - key: MCP_OWNER_SECRET
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: MCP_ALLOW_REGISTRATION
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
